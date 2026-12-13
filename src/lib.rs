@@ -1,39 +1,62 @@
 //! Exact Levenshtein distances over bytes, in packed upper-triangle order.
 //!
-//! Each SIMD lane holds the Myers state of a different pattern. Pattern
-//! tables can be reused across text strings. Very long, unpaired patterns
-//! use a 128-bit kernel that carries only two bits per text column.
+//! Every kernel uses the Myers bit-vector recurrence, with its state held
+//! for many patterns at once in SIMD lanes. Pattern tables are reused across
+//! text strings. The x86-64 kernels are in `x86`, the rest in `kernels`.
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::mem::{size_of, MaybeUninit};
 use std::ptr;
 
 mod kernels;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
-#[derive(Clone, Copy)]
-struct Word<'a> {
-    bytes: &'a [u8],
-    index: usize,
+/// The strings sorted by length, with bytes renumbered to be contiguous.
+struct Input<'a> {
+    texts: Vec<&'a [u8]>,
+    /// Position of each text in the caller's order.
+    index: Vec<usize>,
+    /// Number of distinct bytes. Every text byte is below it.
+    alphabet: usize,
 }
 
-impl Word<'_> {
-    fn blocks(&self) -> usize {
-        self.bytes.len().div_ceil(64)
+/// The packed upper triangle being filled in.
+struct Matrix<'a> {
+    out: &'a mut [MaybeUninit<c_long>],
+    /// `out[base[i] + j]` is the distance of `i` and `j`, for `i < j`.
+    base: Vec<usize>,
+}
+
+impl<'a> Matrix<'a> {
+    fn new(count: usize, out: &'a mut [MaybeUninit<c_long>]) -> Self {
+        let base = (0..count)
+            .map(|i| {
+                let start = out.len() - pair_count(count - i).unwrap();
+                start.wrapping_sub(i + 1)
+            })
+            .collect();
+        Self { out, base }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, a: usize, b: usize, distance: usize) {
+        let slot = if a < b {
+            self.base[a].wrapping_add(b)
+        } else {
+            self.base[b].wrapping_add(a)
+        };
+        self.out[slot].write(distance as c_long);
     }
 }
 
 fn pair_count(n: usize) -> Option<usize> {
-    let odd_factor = if n % 2 == 0 { n.saturating_sub(1) } else { n };
+    let odd_factor = if n.is_multiple_of(2) {
+        n.saturating_sub(1)
+    } else {
+        n
+    };
     (n / 2).checked_mul(odd_factor)
-}
-
-fn row_offset(index: usize, count: usize, pairs: usize) -> usize {
-    pairs - pair_count(count - index).unwrap()
-}
-
-fn put(out: &mut [MaybeUninit<c_long>], rows: &[usize], a: usize, b: usize, d: usize) {
-    let (first, second) = (a.min(b), a.max(b));
-    out[rows[first] + second - first - 1].write(d as c_long);
 }
 
 struct Batch<const LANES: usize> {
@@ -44,15 +67,15 @@ struct Batch<const LANES: usize> {
 }
 
 impl<const LANES: usize> Batch<LANES> {
-    fn new(patterns: &[Word<'_>], alphabet: &[usize; 256], alphabet_len: usize) -> Self {
-        let height = patterns.last().unwrap().blocks();
-        let mut masks = vec![[0; LANES]; alphabet_len * height];
+    fn new(patterns: &[&[u8]], alphabet: usize) -> Self {
+        let height = patterns.last().unwrap().len().div_ceil(64);
+        let mut masks = vec![[0; LANES]; alphabet * height];
         let mut live = vec![[0; LANES]; height];
         for (lane, pattern) in patterns.iter().enumerate() {
-            for (block, bytes) in pattern.bytes.chunks(64).enumerate() {
-                live[block][lane] = u64::MAX >> (64 - bytes.len());
-                for (bit, &byte) in bytes.iter().enumerate() {
-                    masks[alphabet[byte as usize] * height + block][lane] |= 1 << bit;
+            for (block, ids) in pattern.chunks(64).enumerate() {
+                live[block][lane] = u64::MAX >> (64 - ids.len());
+                for (bit, &id) in ids.iter().enumerate() {
+                    masks[id as usize * height + block][lane] |= 1 << bit;
                 }
             }
         }
@@ -67,194 +90,163 @@ impl<const LANES: usize> Batch<LANES> {
 type Kernel<const LANES: usize> =
     unsafe fn(&Batch<LANES>, &[u8], &mut Vec<[u64; LANES]>, &mut Vec<[u64; LANES]>) -> [i64; LANES];
 
-fn compute<const LANES: usize>(
-    words: &[Word<'_>],
-    texts: &[Vec<u8>],
-    alphabet: &[usize; 256],
-    alphabet_len: usize,
-    out: &mut [MaybeUninit<c_long>],
-    rows: &[usize],
-    run: Kernel<LANES>,
-) {
+/// Fills the matrix with a kernel that takes one pattern per lane.
+fn compute<const LANES: usize>(input: &Input<'_>, out: &mut Matrix<'_>, run: Kernel<LANES>) {
+    let Input { texts, index, .. } = input;
     let mut positive = Vec::new();
     let mut negative = Vec::new();
-    let first_nonempty = words.partition_point(|word| word.bytes.is_empty());
+    let mut carries = Vec::new();
+    let first_nonempty = texts.partition_point(|text| text.is_empty());
     for i in 0..first_nonempty {
-        for text in &words[i + 1..] {
-            put(out, rows, words[i].index, text.index, text.bytes.len());
+        for t in i + 1..texts.len() {
+            out.put(index[i], index[t], texts[t].len());
         }
     }
 
-    #[allow(unused_mut)]
     let mut start = first_nonempty;
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 availability was checked above.
-        start = unsafe {
-            kernels::short_avx2::run(words, texts, alphabet_len, first_nonempty, out, rows)
-        };
-    }
-    let mut carries = Vec::new();
-    let limit = words.len() - 1;
-    let tail_length = words[limit].bytes.len();
-    let tail_start = words.partition_point(|word| word.bytes.len() < tail_length);
-    let tail_count = words.len() - tail_start;
-    // A circular assignment fills lanes on equal-length pairs that would
-    // otherwise occupy the partially filled diagonal of the triangle.
-    let balanced = LANES >= 4
-        && tail_length > 64
-        && tail_count > LANES + LANES / 2
-        && tail_count <= 2 * LANES + 1;
-    let end_patterns = if balanced { tail_start } else { limit };
-    while start < end_patterns {
-        let height = words[start].blocks();
+    let limit = texts.len() - 1;
+    while start < limit {
+        let blocks = |i: usize| texts[i].len().div_ceil(64);
+        let height = blocks(start);
         // Keep similar heights together so a single unusually long pattern
         // cannot inflate the work of the other lanes.
         let mut end = start + 1;
-        while end < end_patterns
+        while end < limit
             && end - start < LANES
-            && (words[end].blocks() == height || (height > 1 && words[end].blocks() <= height + 2))
+            && (blocks(end) == height || (height > 1 && blocks(end) <= height + 2))
         {
             end += 1;
         }
-        let patterns = &words[start..end];
+        let patterns = &texts[start..end];
         if patterns.len() == 1 && height > 16 {
-            let pattern = &patterns[0];
-            let batch = Batch::<1>::new(patterns, alphabet, alphabet_len);
-            for (text, ids) in words[start + 1..].iter().zip(&texts[start + 1..]) {
-                let distance = kernels::single_long(&batch, ids, &mut carries);
-                put(out, rows, pattern.index, text.index, distance);
+            let batch = Batch::<1>::new(patterns, input.alphabet);
+            for t in start + 1..texts.len() {
+                let distance = kernels::single_long(&batch, texts[t], &mut carries);
+                out.put(index[start], index[t], distance);
             }
             start = end;
             continue;
         }
-        let batch = Batch::<LANES>::new(patterns, alphabet, alphabet_len);
-        for t in start + 1..words.len() {
-            let text = &words[t];
+        let batch = Batch::<LANES>::new(patterns, input.alphabet);
+        for t in start + 1..texts.len() {
             // SAFETY: compute is called with a kernel supported by this CPU.
-            let delta = unsafe { run(&batch, &texts[t], &mut positive, &mut negative) };
-            for (lane, pattern) in patterns[..(t.min(end) - start)].iter().enumerate() {
-                put(
-                    out,
-                    rows,
-                    pattern.index,
-                    text.index,
-                    (text.bytes.len() as i64 + delta[lane]) as usize,
-                );
+            let delta = unsafe { run(&batch, texts[t], &mut positive, &mut negative) };
+            for (lane, &pattern) in index[start..t.min(end)].iter().enumerate() {
+                let distance = (texts[t].len() as i64 + delta[lane]) as usize;
+                out.put(pattern, index[t], distance);
             }
         }
         start = end;
     }
-    if balanced {
-        let tail = &words[tail_start..];
-        let mut patterns = Vec::with_capacity(LANES);
-        for (t, text) in tail.iter().enumerate() {
-            let count =
-                (tail_count - 1) / 2 + usize::from(tail_count % 2 == 0 && t < tail_count / 2);
-            patterns.clear();
-            patterns.extend((1..=count).map(|step| tail[(t + step) % tail_count]));
-            let batch = Batch::<LANES>::new(&patterns, alphabet, alphabet_len);
-            // SAFETY: compute is called with a kernel supported by this CPU.
-            let delta =
-                unsafe { run(&batch, &texts[tail_start + t], &mut positive, &mut negative) };
-            for (lane, pattern) in patterns.iter().enumerate() {
-                put(
-                    out,
-                    rows,
-                    pattern.index,
-                    text.index,
-                    (text.bytes.len() as i64 + delta[lane]) as usize,
-                );
-            }
+}
+
+/// Instruction sets with a kernel of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Isa {
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    Scalar,
+}
+
+impl Isa {
+    /// Fastest first.
+    const ALL: &'static [Isa] = &[
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512,
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2,
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon,
+        Isa::Scalar,
+    ];
+
+    fn supported(self) -> bool {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512 => x86::has_avx512(),
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => x86::has_avx2(),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            Isa::Scalar => true,
         }
+    }
+
+    fn best() -> Isa {
+        *Isa::ALL.iter().find(|isa| isa.supported()).unwrap()
     }
 }
 
-fn fill(input: &[&[u8]], out: &mut [MaybeUninit<c_long>]) {
-    let count = input.len();
+/// Picks the fastest method for the input.
+fn solve(strings: &[&[u8]], out: &mut [MaybeUninit<c_long>]) {
+    let bytes: usize = strings.iter().map(|string| string.len()).sum();
+    // Every pair costs about as much as a few more columns.
+    let columns = (bytes / 2)
+        .saturating_add(2 * strings.len())
+        .saturating_mul(strings.len());
+    if columns <= TINY_COLUMNS && strings.iter().all(|string| string.len() <= 64) {
+        kernels::tiny(strings, out);
+    } else {
+        fill(Isa::best(), strings, out);
+    }
+}
+
+/// Total text columns up to which a scalar loop beats the setup of `fill`.
+const TINY_COLUMNS: usize = 140;
+
+fn fill(isa: Isa, strings: &[&[u8]], out: &mut [MaybeUninit<c_long>]) {
+    assert!(isa.supported());
     if out.is_empty() {
         return;
     }
-    let mut words: Vec<_> = input
+    let mut order: Vec<_> = strings
         .iter()
         .enumerate()
-        .map(|(index, &bytes)| Word { bytes, index })
+        .map(|(index, string)| (string.len(), index))
         .collect();
-    words.sort_unstable_by_key(|word| (word.bytes.len(), word.index));
+    order.sort_unstable();
 
-    let mut alphabet = [usize::MAX; 256];
-    let mut alphabet_len = 0;
-    let texts: Vec<Vec<u8>> = words
+    let mut ids = [None; 256];
+    let mut alphabet = 0;
+    let mut bytes = Vec::with_capacity(order.iter().map(|&(length, _)| length).sum());
+    for &(_, index) in &order {
+        bytes.extend(strings[index].iter().map(|&byte| {
+            *ids[byte as usize].get_or_insert_with(|| {
+                alphabet += 1;
+                (alphabet - 1) as u8
+            })
+        }));
+    }
+    let mut rest = bytes.as_slice();
+    let texts = order
         .iter()
-        .map(|word| {
-            word.bytes
-                .iter()
-                .map(|&byte| {
-                    let id = &mut alphabet[byte as usize];
-                    if *id == usize::MAX {
-                        *id = alphabet_len;
-                        alphabet_len += 1;
-                    }
-                    *id as u8
-                })
-                .collect()
+        .map(|&(length, _)| {
+            let (text, after) = rest.split_at(length);
+            rest = after;
+            text
         })
         .collect();
-    let rows: Vec<_> = (0..count)
-        .map(|index| row_offset(index, count, out.len()))
-        .collect();
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vbmi2")
-        {
-            compute(
-                &words,
-                &texts,
-                &alphabet,
-                alphabet_len,
-                out,
-                &rows,
-                kernels::avx512::run,
-            );
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            compute(
-                &words,
-                &texts,
-                &alphabet,
-                alphabet_len,
-                out,
-                &rows,
-                kernels::avx2::run,
-            );
-            return;
-        }
+    let input = Input {
+        texts,
+        index: order.iter().map(|&(_, index)| index).collect(),
+        alphabet,
+    };
+    let mut out = Matrix::new(strings.len(), out);
+    match isa {
+        // SAFETY: the instruction set is supported, as asserted above.
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => unsafe { x86::avx512(&input, &mut out) },
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { x86::avx2(&input, &mut out) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => compute(&input, &mut out, kernels::neon::run),
+        Isa::Scalar => compute(&input, &mut out, kernels::scalar::run),
     }
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        compute(
-            &words,
-            &texts,
-            &alphabet,
-            alphabet_len,
-            out,
-            &rows,
-            kernels::neon::run,
-        );
-        return;
-    }
-    compute(
-        &words,
-        &texts,
-        &alphabet,
-        alphabet_len,
-        out,
-        &rows,
-        kernels::scalar::run,
-    );
 }
 
 /// Returns `d(0,1), d(0,2), ..., d(1,2), ...`. Embedded NULs are ordinary bytes.
@@ -264,7 +256,7 @@ pub fn all_pairs(input: &[&[u8]]) -> Vec<c_long> {
     let pairs = pair_count(input.len()).expect("too many pairs");
     assert!(input.iter().all(|word| word.len() <= c_long::MAX as usize));
     let mut out = Vec::with_capacity(pairs);
-    fill(input, &mut out.spare_capacity_mut()[..pairs]);
+    solve(input, &mut out.spare_capacity_mut()[..pairs]);
     // SAFETY: fill writes each packed upper-triangle slot exactly once.
     unsafe { out.set_len(pairs) };
     out
@@ -330,10 +322,144 @@ pub unsafe extern "C" fn distances(
         free(result.cast());
         return ptr::null_mut();
     }
-    fill(&input, std::slice::from_raw_parts_mut(output, pairs));
+    solve(&input, std::slice::from_raw_parts_mut(output, pairs));
     result.write(DistancesResult {
         distances: output.cast(),
         count: result_count,
     });
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(a: &[u8], b: &[u8]) -> c_long {
+        let mut row: Vec<_> = (0..=a.len() as c_long).collect();
+        for &y in b {
+            let mut diagonal = row[0];
+            row[0] += 1;
+            for (j, &x) in a.iter().enumerate() {
+                let substituted = diagonal + c_long::from(x != y);
+                diagonal = row[j + 1];
+                row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+            }
+        }
+        row[a.len()]
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (self.0 >> 33) as usize % limit
+        }
+
+        /// Half of the strings are edited copies of earlier ones, so that
+        /// small distances and long matching runs are covered too.
+        fn strings(&mut self, lengths: &[usize], alphabet: usize) -> Vec<Vec<u8>> {
+            let mut strings: Vec<Vec<u8>> = Vec::new();
+            for &length in lengths {
+                let mut string: Vec<u8> = match strings.len() {
+                    count @ 1.. if self.below(2) == 0 => strings[self.below(count)].clone(),
+                    _ => Vec::new(),
+                };
+                string.truncate(length);
+                while string.len() < length {
+                    string.push((self.below(alphabet) * 7) as u8);
+                }
+                for _ in 0..self.below(4).min(length) {
+                    let from = self.below(length);
+                    let byte = string.remove(from);
+                    string.insert(self.below(length), byte);
+                }
+                strings.push(string);
+            }
+            strings
+        }
+    }
+
+    /// Checks every kernel this machine supports.
+    fn check(strings: &[Vec<u8>]) {
+        let strings: Vec<_> = strings.iter().map(Vec::as_slice).collect();
+        let mut expected = Vec::new();
+        for (i, a) in strings.iter().enumerate() {
+            expected.extend(strings[i + 1..].iter().map(|b| reference(a, b)));
+        }
+        for &isa in Isa::ALL.iter().filter(|isa| isa.supported()) {
+            // A slot that is never written keeps a distance no pair can have.
+            let mut actual = vec![MaybeUninit::new(-1); expected.len()];
+            fill(isa, &strings, &mut actual);
+            // SAFETY: every element was initialized above.
+            let actual: Vec<_> = actual.iter().map(|d| unsafe { d.assume_init() }).collect();
+            let lengths: Vec<_> = strings.iter().map(|s| s.len()).collect();
+            assert!(
+                actual == expected,
+                "{isa:?} is wrong for lengths {lengths:?}"
+            );
+        }
+        if strings.iter().all(|s| s.len() <= 64) {
+            let mut actual = vec![MaybeUninit::new(-1); expected.len()];
+            kernels::tiny(&strings, &mut actual);
+            // SAFETY: every element was initialized above.
+            let actual: Vec<_> = actual.iter().map(|d| unsafe { d.assume_init() }).collect();
+            assert!(actual == expected, "tiny is wrong");
+        }
+    }
+
+    #[test]
+    fn every_short_length() {
+        let mut random = Random(1);
+        let lengths: Vec<_> = (0..=64).chain(0..=64).chain(60..=70).collect();
+        for alphabet in [1, 2, 5, 256] {
+            check(&random.strings(&lengths, alphabet));
+        }
+    }
+
+    #[test]
+    fn every_number_of_short_strings() {
+        let mut random = Random(2);
+        for count in 0..80 {
+            for longest in [8, 16, 32, 64, 65, 200] {
+                let lengths: Vec<_> = (0..count).map(|_| random.below(longest + 1)).collect();
+                check(&random.strings(&lengths, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn every_number_of_blocks() {
+        let mut random = Random(3);
+        for blocks in 1..=40 {
+            for length in [blocks * 64 - 63, blocks * 64 - 1, blocks * 64] {
+                check(&random.strings(&[length, length + 1, length + 130], 3));
+            }
+        }
+        for length in [3000, 4096, 6145] {
+            check(&random.strings(&[length, 2 * length], 9));
+        }
+    }
+
+    #[test]
+    fn mixed_long_strings() {
+        let mut random = Random(4);
+        for count in 1..40 {
+            let widest = [70, 300, 1500][count % 3];
+            let lengths: Vec<_> = (0..count).map(|_| 60 + random.below(widest)).collect();
+            check(&random.strings(&lengths, 20));
+        }
+    }
+
+    #[test]
+    fn equal_long_lengths() {
+        let mut random = Random(5);
+        for count in 2..=20 {
+            for length in [65, 128, 750] {
+                let mut lengths = vec![length; count];
+                lengths.extend([3, 64, 90, 40, 0]);
+                check(&random.strings(&lengths, 26));
+            }
+        }
+    }
 }
