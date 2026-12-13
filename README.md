@@ -52,4 +52,8 @@ Single logical CPU on an AMD EPYC 7763 with AVX2, Clang 19.1.7 and Rust 1.100.1.
 | Synthetic short | 130,816 | 3,219.89 | 1,964.65 | 1.64× | 3,867.42 | 1,997.10 | 1.94× |
 | Synthetic long | 8,128 | 25,828.61 | 24,469.56 | 1.06× | 26,768.01 | 23,717.34 | 1.13× |
 
-The full ordered outputs matched both C++ builds. A separate dynamic-programming oracle passed on native AVX2, emulated x86-64 scalar and emulated AArch64 NEON. The AVX-512 kernel compiled and awaits a hardware run.
+The full ordered outputs matched both C++ builds. A separate dynamic-programming oracle passed on native AVX2, emulated x86-64 scalar and emulated AArch64 NEON. The AVX-512 kernel passed the same oracle on an AMD Ryzen Threadripper PRO 9985WX; it has not been benchmarked.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
